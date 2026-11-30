@@ -3,6 +3,8 @@ from enum import IntEnum
 
 import yaml
 
+from sitadel.config.validators import ConfigError, unknown_keys, validate
+
 
 class Risk(IntEnum):
     """
@@ -20,6 +22,8 @@ class Settings(object):
     # Safe default risk so plugin filtering works even before a config is
     # loaded (matches the default shipped in config/config.yml).
     cfg = {'risk': Risk.NOISY}
+    # Non-fatal notes from the last load (e.g. unrecognised keys).
+    last_warnings = []
 
     _setters = ['risk', 'dns_resolver', 'datastore']
 
@@ -50,7 +54,16 @@ class Settings(object):
         with open(filepath, 'r') as yamlfile:
             try:
                 # Getting config from the file
-                config = yaml.load(yamlfile, Loader=yaml.SafeLoader)
+                config = yaml.load(yamlfile, Loader=yaml.SafeLoader) or {}
+                # Refuse to run on values the scanner cannot use. Reporting every
+                # problem at once beats crashing three phases later.
+                errors = validate(config)
+                if errors:
+                    raise ConfigError(errors)
+                cls.last_warnings = [
+                    "unknown config key ignored: %s" % key
+                    for key in unknown_keys(config)
+                ]
                 # Merging the dictionaries and getting result
                 cls.cfg = {**cls.cfg, **config}
                 # Normalize the risk to the Risk enum so comparisons against

@@ -16,6 +16,7 @@ from sitadel.config import settings
 from sitadel.config.settings import Risk
 from sitadel.request.request import SingleRequest
 from sitadel.utils import banner, manager, output, validator
+from sitadel.utils.capabilities import Capabilities
 from sitadel.utils.container import Services
 from sitadel.model import TargetProfile
 from sitadel.modules.discovery import discover as discover_api
@@ -326,6 +327,7 @@ class Sitadel(object):
         Services.register("findings", Findings())
         Services.register("profile", TargetProfile())
         Services.register("metrics", Metrics())
+        Services.register("capabilities", Capabilities())
         metrics = Services.get("metrics")
         Services.register(
             "request_factory",
@@ -450,6 +452,7 @@ class Sitadel(object):
                 % (scoring["score"], scoring["band"])
             )
             self._print_metrics(metrics)
+            self._report_skips()
 
             meta = self._report_meta(metrics, scoring)
             scan_id = None
@@ -570,10 +573,24 @@ class Sitadel(object):
         if scoring is not None:
             scan["risk_score"] = scoring["score"]
             scan["scoring"] = scoring
+        try:
+            scan["skipped_checks"] = Services.get("capabilities").skipped()
+        except NameError:
+            scan["skipped_checks"] = []
         return {
             "tool": {"name": "Sitadel", "version": __version__},
             "scan": scan,
         }
+
+    def _report_skips(self) -> None:
+        """Surface checks that could not run, so "no findings" is not misread."""
+        try:
+            capabilities = Services.get("capabilities")
+        except NameError:
+            return
+        summary = capabilities.summary()
+        if summary:
+            Services.get("output").error(summary)
 
     def _print_metrics(self, metrics) -> None:
         """Print a one-line metrics summary (also captured in sitadel.log)."""

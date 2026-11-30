@@ -2,6 +2,7 @@ import socket
 import subprocess
 from urllib.parse import urlparse
 
+from sitadel.utils.capabilities import current as capabilities
 from sitadel.utils.container import Services
 from sitadel.config.settings import Risk
 from .. import AttackPlugin
@@ -15,6 +16,10 @@ class Crime(AttackPlugin):
         logger = Services.get("logger")
 
         output.info("Scanning crime (SPDY) vuln...")
+        # 缺 openssl 时明确登记为"未执行"，不要伪装成扫描出错。
+        if not capabilities().require("openssl", type(self).__name__):
+            output.error("skipped: openssl not found in PATH")
+            return None
         ip = ""
         port = "443"
         try:
