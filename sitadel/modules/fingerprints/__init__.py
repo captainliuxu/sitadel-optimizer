@@ -90,10 +90,17 @@ class Fingerprints:
             # Display findings for each category of modules
             for category, result in fingerprints:
                 if result is not None:
+                    # Attribute the detection: without ``plugin`` the report
+                    # could not group or de-duplicate it, and without ``url``
+                    # the reader could not tell which page disclosed it.
                     self.output.finding(
                         "{category} detected: {result}".format(
                             category=category, result=result
-                        )
+                        ),
+                        plugin=type(category).__name__,
+                        finding_type="tech_disclosure",
+                        url=self.url,
+                        evidence=str(result),
                     )
                     # `category` is the plugin's package name (lang, server, …).
                     if profile is not None:

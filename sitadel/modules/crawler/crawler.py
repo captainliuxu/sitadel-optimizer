@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit
 
 import aiohttp
@@ -11,6 +12,14 @@ from sitadel.config import settings
 from sitadel.modules.attacks.targets import Target
 from sitadel.utils.container import Services
 from sitadel.utils.events import PageDiscovered
+
+
+def _metrics():
+    """Scan metrics collector, or ``None`` when not registered (unit tests)."""
+    try:
+        return Services.get("metrics")
+    except NameError:
+        return None
 
 
 def _publish(event) -> None:
@@ -191,18 +200,39 @@ def form_signature(target: Target) -> tuple:
             target.method, target.body_format, names)
 
 
-async def _fetch(session: aiohttp.ClientSession, url: str, timeout: int) -> str | None:
+async def _fetch(session: aiohttp.ClientSession, url: str, timeout: int):
+    """Fetch ``url``; return ``(html, headers)`` or ``None`` when not usable.
+
+    Response headers are returned alongside the body so later phases can audit
+    every crawled page (security headers, cookies) **without issuing a second
+    request per page** — the headers are a by-product of the crawl that was
+    already happening.
+    The crawl goes through ``aiohttp`` directly (not ``SingleRequest``), so it
+    must account for its own wire traffic — otherwise the reported request count
+    would silently undercount and no longer reconcile with the target's log.
+    """
+    metrics = _metrics()
+    if metrics is not None:
+        metrics.incr("requests_total")
+    started = time.perf_counter()
     try:
         async with session.get(
             url, timeout=aiohttp.ClientTimeout(total=timeout)
         ) as resp:
+            if metrics is not None:
+                metrics.incr("requests_ok")
+                metrics.observe_latency((time.perf_counter() - started) * 1000.0)
             ctype = resp.headers.get("Content-Type", "").lower()
             if resp.status != 200 or "html" not in ctype:
                 return None
             raw = await resp.read()
-            return raw.decode(resp.charset or "utf-8", errors="ignore")
+            # Materialise the headers before the response context closes.
+            headers = {str(k): str(v) for k, v in resp.headers.items()}
+            return raw.decode(resp.charset or "utf-8", errors="ignore"), headers
     except Exception:
         # A single failing request must never abort the crawl.
+        if metrics is not None:
+            metrics.incr("requests_failed")
         return None
 
 
@@ -222,6 +252,9 @@ async def _crawl(start_url: str, user_agent: str, cfg: dict) -> list[str]:
     # Fetched page bodies (truncated), reused by the passive secret scanner so
     # it need not re-fetch every crawled page.
     bodies: dict[str, str] = {}
+    # Response headers per crawled page, reused by the per-page header/cookie
+    # audits so coverage is per-page instead of start-URL-only.
+    page_headers: dict[str, dict] = {}
     _publish(PageDiscovered(start_url))
     queue: asyncio.Queue = asyncio.Queue()
     queue.put_nowait((start_url, 0))
@@ -248,9 +281,13 @@ async def _crawl(start_url: str, user_agent: str, cfg: dict) -> list[str]:
                     html = await _fetch(session, url, timeout)
                     if html is None:
                         continue
+                    html, response_headers = html
                     # Retain the body (truncated) for the passive secret scan.
                     if len(bodies) < max_pages:
                         bodies[url] = html[:_MAX_BODY]
+                    # Retain headers for the per-page security audits.
+                    if len(page_headers) < max_pages:
+                        page_headers[url] = response_headers
                     # Collect forms on every fetched page (leaves included), so
                     # a form at max depth is still discovered.
                     for target in _extract_forms(url, html, host):
@@ -287,19 +324,23 @@ async def _crawl(start_url: str, user_agent: str, cfg: dict) -> list[str]:
             task.cancel()
         await asyncio.gather(*workers, return_exceptions=True)
 
-    return sorted(results), forms, bodies
+    return sorted(results), forms, bodies, page_headers
 
 
 def crawl(url, user_agent):
     output = Services.get("output")
     output.info("Start crawling the target website")
-    urls, form_targets, page_bodies = asyncio.run(
+    urls, form_targets, page_bodies, page_headers = asyncio.run(
         _crawl(str(url), user_agent, _config())
     )
     # Expose the fetched page bodies for the passive secret scanner (registered
     # as a side effect like ``form_targets``, so re-fetching is unnecessary).
     if page_bodies:
         Services.register("page_bodies", page_bodies)
+    # Expose per-page response headers for the per-page security audits (same
+    # no-extra-request principle).
+    if page_headers:
+        Services.register("page_headers", page_headers)
     # Register discovered forms as injectable targets, mirroring how API
     # discovery registers ``api_targets``; ``build_targets`` extends with them.
     # The public return stays ``list[str]`` so existing callers are unaffected.

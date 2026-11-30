@@ -234,9 +234,38 @@ def to_html(findings: list[Finding]) -> str:
 
 _SERIALIZERS = {"json": to_json, "sarif": to_sarif, "html": to_html}
 
+# Schema version of the enveloped JSON report. Bump on any breaking change so
+# downstream consumers (dashboards, CI gates) can detect it.
+JSON_SCHEMA_VERSION = "1.1"
 
-def write_report(findings: list[Finding], fmt: str, path: str) -> None:
-    """Serialize ``findings`` in ``fmt`` and write to ``path``."""
-    serializer = _SERIALIZERS[fmt]
+
+def to_json_envelope(findings: list[Finding], meta: dict | None = None) -> str:
+    """Serialize findings together with scan metadata.
+
+    The legacy ``to_json`` emits a bare array, which carries no scan identity:
+    a consumer cannot tell which target, when, with what tool version, how many
+    requests, or how long. The envelope keeps the findings array intact under
+    ``findings`` and adds the context around it.
+    """
+    doc = {
+        "schema_version": JSON_SCHEMA_VERSION,
+        "tool": (meta or {}).get("tool", {"name": "Sitadel"}),
+        "scan": (meta or {}).get("scan", {}),
+        "findings": [_to_dict(f) for f in findings],
+    }
+    return json.dumps(doc, indent=2)
+
+
+def write_report(findings: list[Finding], fmt: str, path: str,
+                 meta: dict | None = None) -> None:
+    """Serialize ``findings`` in ``fmt`` and write to ``path``.
+
+    ``meta`` is optional: when omitted (or for non-JSON formats) the legacy
+    bare-array output is produced, so existing callers and tests are unaffected.
+    """
+    if fmt == "json" and meta is not None:
+        payload = to_json_envelope(findings, meta)
+    else:
+        payload = _SERIALIZERS[fmt](findings)
     with open(path, "w", encoding="utf-8") as fh:
-        fh.write(serializer(findings))
+        fh.write(payload)

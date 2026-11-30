@@ -3,6 +3,7 @@ import re
 
 from sitadel.modules.fingerprints import FingerprintPlugin
 from sitadel.utils.container import Services
+from sitadel.utils.context import current_url
 
 
 def match_signatures(signatures, headers, content):
@@ -74,9 +75,16 @@ class Wappalyzer(FingerprintPlugin):
         except NameError:
             profile = None
 
+        url = current_url()
         for tech, category in sorted(detected.items()):
             if profile is not None:
                 profile.add(category, tech)
-            output.finding(f"Technology detected: {tech} ({category})")
+            output.finding(
+                f"Technology detected: {tech} ({category})",
+                plugin="Wappalyzer",
+                finding_type="tech_disclosure",
+                url=url,
+                evidence=f"{tech} ({category})",
+            )
         # The profile carries the structured result; nothing to return.
         return None

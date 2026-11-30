@@ -162,6 +162,20 @@ KNOWLEDGE: dict[str, dict] = {
             "frame-ancestors)."
         ),
     },
+    "tech_disclosure": {
+        "severity": Severity.INFO,
+        "confidence": "firm",
+        "cwe": "CWE-200",
+        "owasp": "A05:2021-Security Misconfiguration",
+        "wstg": "WSTG-INFO-02",
+        "remediation": (
+            "Suppress or genericise headers that disclose server, framework and "
+            "language versions (Server, X-Powered-By, X-AspNet-Version, "
+            "X-Generator), and strip framework names/versions from error pages "
+            "and static asset paths. Version disclosure is what turns a broad "
+            "scan into a targeted one."
+        ),
+    },
     "cors": {
         "severity": Severity.HIGH,
         "confidence": "firm",

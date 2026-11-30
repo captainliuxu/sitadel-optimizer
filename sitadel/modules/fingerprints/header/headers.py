@@ -1,5 +1,6 @@
 from sitadel.modules.fingerprints import FingerprintPlugin
 from sitadel.utils.container import Services
+from sitadel.utils.context import current_url
 
 
 class Headers(FingerprintPlugin):
@@ -90,8 +91,16 @@ class Headers(FingerprintPlugin):
         # the dedicated SecurityHeaders module (secheaders.py); this module only
         # reports uncommon/unexpected headers below to avoid double-reporting.
         try:
+            url = current_url()
             for key in headers.keys():
                 if key not in fields:
-                    self.output.finding('Uncommon header "%s" found, with contents: %s' % (key, headers[key]))
+                    self.output.finding(
+                        'Uncommon header "%s" found, with contents: %s'
+                        % (key, headers[key]),
+                        plugin="Headers",
+                        finding_type="tech_disclosure",
+                        url=url,
+                        evidence="%s: %s" % (key, headers[key]),
+                    )
         except Exception as e:
             self.logger.error(e)

@@ -10,6 +10,7 @@ import argparse
 import sys
 import signal
 import threading
+from datetime import datetime
 from sitadel import __version__
 from sitadel.config import settings
 from sitadel.config.settings import Risk
@@ -23,6 +24,7 @@ from sitadel.request.auth import Authenticator
 from sitadel.utils.datastore import Datastore
 from sitadel.utils.events import EventBus, Phase, RiskLevel
 from sitadel.utils.logs import setup_logging
+from sitadel.utils.metrics import Metrics
 from sitadel.utils.output import Output
 
 
@@ -162,6 +164,13 @@ class Sitadel(object):
             help="Report format for the findings (default: stdout only)",
         )
         parser.add_argument(
+            "--json-legacy",
+            dest="json_legacy",
+            action="store_true",
+            help="Emit the legacy bare-array JSON instead of the versioned "
+                 "envelope (which adds tool/scan metadata including metrics)",
+        )
+        parser.add_argument(
             "--tui",
             dest="tui",
             action="store_true",
@@ -196,7 +205,11 @@ class Sitadel(object):
                 """Write the collected findings in ``fmt``; return (path, n)."""
                 findings = Services.get("findings").all()
                 path = args.output or f"sitadel-report.{fmt}"
-                write_report(findings, fmt, path)
+                try:
+                    meta = self._report_meta(Services.get("metrics"))
+                except NameError:
+                    meta = None
+                write_report(findings, fmt, path, meta=meta)
                 return path, len(findings)
 
             # Auto-prompt for a format at the end only when one wasn't already
@@ -255,6 +268,8 @@ class Sitadel(object):
         Services.register("output", Output(args.verbosity, quiet=quiet))
         Services.register("findings", Findings())
         Services.register("profile", TargetProfile())
+        Services.register("metrics", Metrics())
+        metrics = Services.get("metrics")
         Services.register(
             "request_factory",
             SingleRequest(
@@ -301,11 +316,12 @@ class Sitadel(object):
         try:
             # Run the fingerprint modules
             self._phase("fingerprint")
-            self.ma.fingerprints(
-                args.fingerprint,
-                self.url,
-                args.cookie,
-            )
+            with metrics.phase("fingerprint"):
+                self.ma.fingerprints(
+                    args.fingerprint,
+                    self.url,
+                    args.cookie,
+                )
 
             # Show the assembled target profile that will drive attack selection
             profile = Services.get("profile")
@@ -314,7 +330,8 @@ class Sitadel(object):
 
             # Run the crawler to discover urls
             self._phase("crawl")
-            discovered_urls = self.ma.crawler(self.url, args.user_agent)
+            with metrics.phase("crawl"):
+                discovered_urls = self.ma.crawler(self.url, args.user_agent)
 
             # Record the crawl surface. The count goes to console + file; the
             # full list is file-only (-v) so the log lets you review every path
@@ -352,21 +369,59 @@ class Sitadel(object):
 
             # Run the attack modules on discovered urls
             self._phase("attack")
-            self.ma.attacks(args.attack, self.url, discovered_urls)
+            with metrics.phase("attack"):
+                self.ma.attacks(args.attack, self.url, discovered_urls)
         except KeyboardInterrupt:
             raise
         finally:
             # Write the findings report (console findings are printed live by
             # Output.finding regardless of the chosen format).
+            self._print_metrics(metrics)
             if args.report_format != "stdout":
                 findings = Services.get("findings").all()
                 path = args.output or f"sitadel-report.{args.report_format}"
-                write_report(findings, args.report_format, path)
+                legacy = getattr(args, "json_legacy", False)
+                meta = None if legacy else self._report_meta(metrics)
+                write_report(findings, args.report_format, path, meta=meta)
                 Services.get("output").info(
                     f"Wrote {len(findings)} finding(s) to {path}"
                 )
             if not quiet:
                 self.bn.postscript()
+
+    def _report_meta(self, metrics) -> dict:
+        """Scan identity block for the versioned JSON report envelope.
+
+        Everything here is measured, not assumed: a reader can reconcile the
+        request count against the target's own access log.
+        """
+        scan = {
+            "target": str(self.url),
+            "risk_level": int(settings.risk),
+            "finished_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        }
+        scan.update(metrics.snapshot())
+        return {
+            "tool": {"name": "Sitadel", "version": __version__},
+            "scan": scan,
+        }
+
+    def _print_metrics(self, metrics) -> None:
+        """Print a one-line metrics summary (also captured in sitadel.log)."""
+        snap = metrics.snapshot()
+        req = snap["requests"]
+        latency = snap["latency_ms"]
+        Services.get("output").info(
+            "Metrics: requests=%d (ok=%d failed=%d timeout=%d out-of-scope=%d) "
+            "avg=%.1fms p95=%.1fms wall=%.0fms phases=%s"
+            % (
+                req["total"], req["ok"], req["failed"], req["timeout"],
+                req["out_of_scope"], latency["avg"], latency["p95"],
+                snap["wall_ms"],
+                ", ".join("%s=%.0fms" % (k, v) for k, v in snap["phases_ms"].items())
+                or "-",
+            )
+        )
 
 
 def main():

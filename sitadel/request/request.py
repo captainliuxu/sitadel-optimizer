@@ -16,6 +16,18 @@ from . import ragent as ragent
 _POOL_SIZE = 20
 
 
+def _metrics():
+    """The scan metrics collector, or ``None`` when it is not registered.
+
+    Optional by design: unit tests and direct ``SingleRequest`` use have no
+    collector, and every counter call must stay a no-op there.
+    """
+    try:
+        return Services.get("metrics")
+    except NameError:
+        return None
+
+
 class _RateLimiter:
     """Global request spacer: at most ``rate`` requests/second across all threads.
 
@@ -120,6 +132,9 @@ class SingleRequest:
         # inward but the request itself still targets the in-scope host).
         if not self._in_scope(url):
             output.debug("Skipping out-of-scope request: %s" % url)
+            metrics = _metrics()
+            if metrics is not None:
+                metrics.incr("requests_out_of_scope")
             return None
         prepped = self.prepare_request(url, method, payload, headers, cookies)
         # File-only trace of every request the scan makes. Since all attack
@@ -131,6 +146,10 @@ class SingleRequest:
         )
         # Honor the global rate limit (no-op when unset) before going on the wire.
         self._limiter.acquire()
+        metrics = _metrics()
+        if metrics is not None:
+            metrics.incr("requests_total")
+        started = time.perf_counter()
         try:
             resp = self.session.send(
                 prepped,
@@ -139,6 +158,9 @@ class SingleRequest:
                 allow_redirects=follow,
                 verify=self.verify,
             )
+            if metrics is not None:
+                metrics.incr("requests_ok")
+                metrics.observe_latency((time.perf_counter() - started) * 1000.0)
             # A redirect chain may have landed off-scope; never let off-host
             # content feed detection — discard it like a skipped request.
             if resp is not None and self.scope_hosts and not self._in_scope(resp.url):
@@ -156,10 +178,16 @@ class SingleRequest:
         except Timeout:
             # requests raises requests.exceptions.Timeout (a RequestException),
             # not the builtin TimeoutError, so it must be caught explicitly.
+            if metrics is not None:
+                metrics.incr("requests_timeout")
             output.error(f"Timeout error on the URL: {url}")
         except ConnectionError as err:
+            if metrics is not None:
+                metrics.incr("requests_failed")
             output.error(f"Connection error on the URL: {url}\n {err}\n")
         except RequestException as err:
+            if metrics is not None:
+                metrics.incr("requests_failed")
             output.error(f"Error while trying to contact the website:\n {err}\n")
         # On any handled error return None so callers can degrade gracefully
         # (a single failing request must never abort the whole scan).
