@@ -192,7 +192,118 @@ def _std_cell(finding: Finding) -> str:
     return _html.escape(" / ".join(parts))
 
 
-def to_html(findings: list[Finding]) -> str:
+def _severity_counts(findings):
+    counts: dict[str, int] = {}
+    for finding in findings:
+        severity = finding.severity.value if isinstance(finding.severity, Severity) else finding.severity
+        key = (severity or "info").lower()
+        counts[key] = counts.get(key, 0) + 1
+    return counts
+
+
+def _affected_pages(findings):
+    urls = set()
+    for finding in findings:
+        if finding.url:
+            urls.add(finding.url)
+        urls.update(finding.other_urls or ())
+    return urls
+
+
+def _meta_card(meta, findings):
+    """Header block: what was scanned, when, and with what result.
+
+    Without this, a report is an untethered list. The reader cannot tell whether
+    it is from this morning or last month, or which target it belongs to.
+    """
+    meta = meta or {}
+    scan = meta.get("scan") or {}
+    tool = meta.get("tool") or {}
+    pages = _affected_pages(findings)
+
+    score = scan.get("risk_score")
+    scoring = scan.get("scoring") or {}
+    band = scoring.get("band") or ""
+    requests = (scan.get("requests") or {}).get("total")
+    phases = scan.get("phases_ms") or {}
+
+    def cell(label, value):
+        return (f'<div class="mcell"><span class="mlabel">{_html.escape(label)}</span>'
+                f'<span class="mvalue">{_html.escape(str(value))}</span></div>')
+
+    items = [
+        cell("目标", scan.get("target") or "（未记录）"),
+        cell("完成时间", scan.get("finished_at") or "（未记录）"),
+        cell("工具版本", (tool.get("version") and f"{tool.get('name','Sitadel')} {tool['version']}") or "（未记录）"),
+        cell("发现数", len(findings)),
+        cell("受影响页面", len(pages)),
+        cell("HTTP 请求数", requests if requests is not None else "（未采集）"),
+        cell("扫描耗时", f"{scan.get('wall_ms', 0):.0f} ms" if scan.get("wall_ms") else "（未采集）"),
+        cell("阶段耗时", " / ".join(f"{k} {v:.0f}ms" for k, v in phases.items()) or "（未采集）"),
+    ]
+
+    score_html = ""
+    if score is not None:
+        score_html = (
+            '<div class="score"><div class="score-num">'
+            f'{score:.1f}</div><div class="score-cap">风险分（0–100）· {_html.escape(band)}</div></div>'
+        )
+
+    return (
+        '<section class="meta">'
+        f'{score_html}<div class="mgrid">{"".join(items)}</div>'
+        "</section>"
+    )
+
+
+def _tier_section(findings):
+    """Findings grouped into fix windows, with the top contribution per tier."""
+    from sitadel.report.prioritize import fix_tiers
+
+    tiers = fix_tiers(findings)
+    if not tiers:
+        return ""
+    blocks = []
+    for tier, items in tiers:
+        rows = []
+        for finding in items[:8]:
+            severity = finding.severity.value if isinstance(finding.severity, Severity) else finding.severity
+            rows.append(
+                "<li>"
+                f'<span class="badge sev-{_html.escape(severity or "info")}">{_html.escape(severity or "info")}</span>'
+                f'{_html.escape(finding.title or "")}'
+                + (f'<span class="occ">×{finding.occurrences}</span>' if finding.occurrences > 1 else "")
+                + "</li>"
+            )
+        more = (f'<li class="more">另有 {len(items) - 8} 条同类项，见明细表</li>'
+                if len(items) > 8 else "")
+        blocks.append(
+            f'<div class="tier"><h3>{_html.escape(tier)}<span class="tier-count">{len(items)}</span></h3>'
+            f'<ul>{"".join(rows)}{more}</ul></div>'
+        )
+    return '<section><h2>修复优先级</h2><div class="tiers">' + "".join(blocks) + "</div></section>"
+
+
+def _owasp_section(findings):
+    from sitadel.report.charts import owasp_bars
+    from sitadel.report.prioritize import group_by_owasp
+
+    groups = group_by_owasp(findings)
+    if not groups:
+        return ""
+    bars = owasp_bars(groups)
+    return ('<section><h2>按 OWASP Top 10 分类</h2>'
+            f'<div class="chart">{bars}</div></section>')
+
+
+def to_html(findings: list[Finding], meta: dict | None = None) -> str:
+    """Render a standalone HTML report.
+
+    ``meta`` is optional so hand-built finding lists still render; when present
+    it supplies the scan identity header, the risk score, and the chart data.
+    """
+    from sitadel.report.charts import donut, severity_legend
+
     rows = []
     for f in findings:
         severity = f.severity.value if isinstance(f.severity, Severity) else f.severity
@@ -214,24 +325,74 @@ def to_html(findings: list[Finding]) -> str:
             + "".join(f"<td>{c}</td>" for c in cells)
             + "</tr>"
         )
-    body = "\n".join(rows) or '<tr><td colspan="9">No findings</td></tr>'
+    body = "\n".join(rows) or '<tr><td colspan="9">没有发现</td></tr>'
+
+    counts = _severity_counts(findings)
+    charts_html = (
+        '<section><h2>风险分布</h2><div class="dist">'
+        f'<div class="chart">{donut(counts)}</div>'
+        f'<div class="dist-side">{severity_legend(counts)}</div>'
+        "</div></section>"
+    )
+
+    style = (
+        "body{font-family:-apple-system,'Segoe UI',sans-serif;margin:0;padding:28px;"
+        "color:#1f2933;background:#fff;line-height:1.6}"
+        ".wrap{max-width:1080px;margin:0 auto}"
+        "h1{font-size:22px;margin:0 0 4px}"
+        "h2{font-size:16px;margin:28px 0 10px;padding-bottom:6px;border-bottom:1px solid #e5e7eb}"
+        "h3{font-size:14px;margin:0 0 8px}"
+        ".meta{display:flex;gap:24px;align-items:center;background:#f8f9fb;border:1px solid #e5e7eb;"
+        "border-radius:10px;padding:18px;margin:16px 0}"
+        ".mgrid{display:grid;grid-template-columns:repeat(4,1fr);gap:10px 18px;flex:1}"
+        ".mcell{display:flex;flex-direction:column}"
+        ".mlabel{font-size:11px;color:#6b7280}"
+        ".mvalue{font-size:13px;font-weight:600;word-break:break-all}"
+        ".score{text-align:center;min-width:120px}"
+        ".score-num{font-size:38px;font-weight:700;color:#3b6ea5;line-height:1}"
+        ".score-cap{font-size:11px;color:#6b7280;margin-top:4px}"
+        ".dist{display:flex;gap:28px;align-items:center;flex-wrap:wrap}"
+        ".legend{display:flex;flex-direction:column;gap:6px;font-size:13px}"
+        ".lg-item i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:6px}"
+        ".chart{overflow-x:auto}"
+        ".tiers{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:14px}"
+        ".tier{background:#f8f9fb;border:1px solid #e5e7eb;border-radius:8px;padding:12px 14px}"
+        ".tier ul{margin:0;padding-left:16px;font-size:13px}"
+        ".tier li{margin:5px 0}"
+        ".tier-count{float:right;font-weight:400;color:#6b7280;font-size:12px}"
+        ".more{color:#6b7280;list-style:none;margin-left:-16px}"
+        ".occ{color:#6b7280;font-size:11px;margin-left:6px}"
+        "table{border-collapse:collapse;width:100%;font-size:12px}"
+        "th,td{border:1px solid #e5e7eb;padding:6px 8px;text-align:left;vertical-align:top}"
+        "th{background:#1f2933;color:#fff;font-weight:600}"
+        ".badge{display:inline-block;padding:1px 6px;border-radius:3px;font-size:11px;"
+        "margin-right:6px;background:#eef1f4}"
+        ".sev-critical td:first-child,.sev-critical{background:#b60205;color:#fff}"
+        ".sev-high td:first-child,.sev-high{background:#d93f0b;color:#fff}"
+        ".sev-medium td:first-child,.sev-medium{background:#fbca04}"
+        ".sev-low td:first-child,.sev-low{background:#c2e0c6}"
+        "footer{margin-top:28px;color:#6b7280;font-size:11px}"
+    )
+
     return (
-        "<!doctype html><html><head><meta charset='utf-8'>"
-        "<title>Sitadel report</title>"
-        "<style>body{font-family:sans-serif}table{border-collapse:collapse;width:100%}"
-        "th,td{border:1px solid #ccc;padding:6px;text-align:left;vertical-align:top}"
-        "th{background:#222;color:#fff}"
-        ".sev-critical td:first-child{background:#b60205;color:#fff}"
-        ".sev-high td:first-child{background:#d93f0b;color:#fff}"
-        ".sev-medium td:first-child{background:#fbca04}"
-        ".sev-low td:first-child{background:#c2e0c6}"
-        "</style></head><body>"
-        f"<h1>Sitadel report</h1><p>{len(findings)} finding(s)</p>"
-        "<table><thead><tr><th>Severity</th><th>Confidence</th><th>Title</th>"
-        "<th>URL</th><th>Parameter</th><th>Count</th><th>Evidence</th>"
-        "<th>CWE / OWASP / WSTG</th><th>Remediation</th></tr></thead>"
-        f"<tbody>{body}</tbody></table>"
-        "</body></html>"
+        "<!doctype html><html lang='zh-CN'><head><meta charset='utf-8'>"
+        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+        "<title>Sitadel 扫描报告</title>"
+        f"<style>{style}</style></head><body><div class='wrap'>"
+        "<h1>Sitadel 扫描报告</h1>"
+        f"<div class='sub'>{len(findings)} 条发现，覆盖 {len(_affected_pages(findings))} 个页面</div>"
+        f"{_meta_card(meta, findings)}"
+        f"{charts_html}"
+        f"{_owasp_section(findings)}"
+        f"{_tier_section(findings)}"
+        "<section><h2>发现明细</h2>"
+        "<table><thead><tr><th>严重度</th><th>置信度</th><th>问题</th>"
+        "<th>地址</th><th>参数</th><th>次数</th><th>证据</th>"
+        "<th>CWE / OWASP / WSTG</th><th>修复建议</th></tr></thead>"
+        f"<tbody>{body}</tbody></table></section>"
+        "<footer>本报告由 Sitadel 被动扫描生成，未发送任何攻击载荷；"
+        "仅可用于已获授权的目标。</footer>"
+        "</div></body></html>"
     )
 
 
@@ -268,6 +429,8 @@ def write_report(findings: list[Finding], fmt: str, path: str,
     """
     if fmt == "json" and meta is not None:
         payload = to_json_envelope(findings, meta)
+    elif fmt == "html":
+        payload = to_html(findings, meta)
     else:
         payload = _SERIALIZERS[fmt](findings)
     with open(path, "w", encoding="utf-8") as fh:

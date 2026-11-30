@@ -84,7 +84,19 @@ class Headers(FingerprintPlugin):
                   'X-Powered-By',
                   'Keep-Alive',
                   'Content-language',
-                  'X-UA-Compatible'
+                  'X-UA-Compatible',
+                  # Modern response headers that the original list predates.
+                  # Without these, hardening a site by *adding* a header made
+                  # the scanner report it as an "uncommon header" — the report
+                  # penalised the fix.
+                  'Referrer-Policy',
+                  'Permissions-Policy',
+                  'Cross-Origin-Opener-Policy',
+                  'Cross-Origin-Resource-Policy',
+                  'Cross-Origin-Embedder-Policy',
+                  'X-Permitted-Cross-Domain-Policies',
+                  'X-DNS-Prefetch-Control',
+                  'X-XSS-Protection',
                   )
 
         # Security-header hygiene (X-Frame-Options, HSTS, CSP, …) is audited by

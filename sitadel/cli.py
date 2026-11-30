@@ -22,6 +22,14 @@ from sitadel.modules.discovery import discover as discover_api
 from sitadel.report import Findings, write_report
 from sitadel.report.aggregate import aggregate_site, summarize
 from sitadel.report.scoring import score_findings
+from sitadel.storage import (
+    compare as compare_scans,
+    latest_scan_id,
+    list_scans,
+    load_findings,
+    save_scan,
+    summary_line,
+)
 from sitadel.request.auth import Authenticator
 from sitadel.utils.datastore import Datastore
 from sitadel.utils.events import EventBus, Phase, RiskLevel
@@ -43,7 +51,8 @@ class Sitadel(object):
         # Prepare the possible values for risk levels
         risk_values = [r.value for r in Risk]
         # Add arguments
-        parser.add_argument("url", help="URL of the website to scan")
+        parser.add_argument("url", nargs="?",
+                            help="URL of the website to scan (omit with --list)")
         parser.add_argument(
             "-r",
             "--risk",
@@ -175,6 +184,32 @@ class Sitadel(object):
                  "pages it affects",
         )
         parser.add_argument(
+            "--db",
+            dest="db",
+            default="sitadel.db",
+            help="SQLite file used by --save/--list/--compare",
+        )
+        parser.add_argument(
+            "--save",
+            dest="save",
+            action="store_true",
+            help="Store this scan in the database (history + comparison)",
+        )
+        parser.add_argument(
+            "--list",
+            dest="list",
+            action="store_true",
+            help="List stored scans and exit (no target needed)",
+        )
+        parser.add_argument(
+            "--compare",
+            dest="compare",
+            type=int,
+            metavar="ID",
+            help="After scanning, compare with stored scan ID (0 = the one "
+                 "immediately before this run)",
+        )
+        parser.add_argument(
             "--json-legacy",
             dest="json_legacy",
             action="store_true",
@@ -196,6 +231,14 @@ class Sitadel(object):
         )
         parser.add_argument("--version", action="version", version=self.bn.version())
         args = parser.parse_args()
+
+        # History listing needs no target, so it short-circuits before any scan
+        # setup. Every other path still requires a URL.
+        if getattr(args, "list", False):
+            self._list_scans(args.db)
+            return
+        if not args.url:
+            parser.error("需要目标 URL（或用 --list 查看历史扫描）")
 
         # Decide the front-end. The live TUI runs only when explicitly requested
         # *and* attached to a real terminal (piped/CI runs fall back to stdout).
@@ -408,16 +451,108 @@ class Sitadel(object):
             )
             self._print_metrics(metrics)
 
+            meta = self._report_meta(metrics, scoring)
+            scan_id = None
+            if getattr(args, "save", False):
+                scan_id = self._persist(args.db, meta, view)
+            if getattr(args, "compare", None) is not None:
+                self._compare(args.db, args.compare, view, scan_id)
+
             if args.report_format != "stdout":
                 path = args.output or f"sitadel-report.{args.report_format}"
                 legacy = getattr(args, "json_legacy", False)
-                meta = None if legacy else self._report_meta(metrics, scoring)
-                write_report(view, args.report_format, path, meta=meta)
+                write_report(view, args.report_format, path,
+                             meta=None if legacy else meta)
                 Services.get("output").info(
                     f"Wrote {len(view)} finding(s) to {path}"
                 )
             if not quiet:
                 self.bn.postscript()
+
+    # -- persistence helpers ------------------------------------------------
+    @staticmethod
+    def _out():
+        """Console output that also works before a scan registers services.
+
+        ``--list`` runs without any scan setup, so it cannot assume the
+        ``output`` service exists.
+        """
+        try:
+            return Services.get("output")
+        except NameError:
+            return output.Output()
+
+    def _scan_urls(self):
+        """Crawled page URLs, when the crawl phase captured them."""
+        try:
+            return list(Services.get("page_headers").keys())
+        except NameError:
+            return []
+
+    def _persist(self, db_path, meta, findings):
+        """Store the scan; a storage failure must not lose the scan itself."""
+        output = Services.get("output")
+        try:
+            scan_id = save_scan(db_path, meta=meta, findings=findings,
+                                urls=self._scan_urls())
+        except Exception as err:  # sqlite3.Error, OSError, ...
+            output.error("保存扫描结果失败（%s）：%s" % (db_path, err))
+            return None
+        output.info("已保存为扫描 #%d → %s" % (scan_id, db_path))
+        return scan_id
+
+    def _list_scans(self, db_path):
+        output = self._out()
+        try:
+            rows = list_scans(db_path)
+        except Exception as err:
+            output.error("读取扫描历史失败（%s）：%s" % (db_path, err))
+            return
+        if not rows:
+            output.info("没有历史扫描记录（%s）" % db_path)
+            return
+        output.info("%-5s %-34s %-20s %8s %7s" % ("ID", "目标", "完成时间", "发现数", "风险分"))
+        for row in rows:
+            output.info("%-5d %-34s %-20s %8s %7s" % (
+                row["id"], (row["target"] or "")[:34],
+                (row["finished_at"] or "")[:19],
+                row["total_findings"] if row["total_findings"] is not None else "-",
+                row["risk_score"] if row["risk_score"] is not None else "-",
+            ))
+
+    def _compare(self, db_path, requested_id, findings, current_scan_id):
+        """Diff this run against a stored one and print the result."""
+        output = self._out()
+        previous_id = requested_id
+        if previous_id <= 0:
+            # "the one before this run": newest stored id that is not ourselves.
+            candidate = latest_scan_id(db_path)
+            if candidate is not None and candidate == current_scan_id:
+                rows = list_scans(db_path, limit=2)
+                candidate = rows[1]["id"] if len(rows) > 1 else None
+            previous_id = candidate
+        if not previous_id:
+            output.error("没有可对比的历史扫描，请先用 --save 保存一次")
+            return
+
+        try:
+            previous = load_findings(db_path, previous_id)
+        except Exception as err:
+            output.error("读取扫描 #%s 失败：%s" % (previous_id, err))
+            return
+
+        diff = compare_scans(previous, findings)
+        output.info("与扫描 #%d 对比：%s" % (previous_id, summary_line(diff)))
+        for finding in diff["new"][:10]:
+            output.info("  [新增] %s  %s" % (
+                finding.severity.value if hasattr(finding.severity, "value")
+                else finding.severity, finding.title))
+        for finding in diff["fixed"][:10]:
+            output.info("  [已修] %s  %s" % (
+                finding.severity.value if hasattr(finding.severity, "value")
+                else finding.severity, finding.title))
+        if len(diff["new"]) > 10 or len(diff["fixed"]) > 10:
+            output.info("  （仅显示前 10 条）")
 
     def _report_meta(self, metrics, scoring=None) -> dict:
         """Scan identity block for the versioned JSON report envelope.
