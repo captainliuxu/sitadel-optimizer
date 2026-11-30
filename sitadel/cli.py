@@ -20,6 +20,8 @@ from sitadel.utils.container import Services
 from sitadel.model import TargetProfile
 from sitadel.modules.discovery import discover as discover_api
 from sitadel.report import Findings, write_report
+from sitadel.report.aggregate import aggregate_site, summarize
+from sitadel.report.scoring import score_findings
 from sitadel.request.auth import Authenticator
 from sitadel.utils.datastore import Datastore
 from sitadel.utils.events import EventBus, Phase, RiskLevel
@@ -164,6 +166,15 @@ class Sitadel(object):
             help="Report format for the findings (default: stdout only)",
         )
         parser.add_argument(
+            "--aggregate",
+            dest="aggregate",
+            choices=["endpoint", "site"],
+            default="site",
+            help="Report granularity: 'endpoint' keeps one row per affected page, "
+                 "'site' collapses a repeated issue into one row listing the "
+                 "pages it affects",
+        )
+        parser.add_argument(
             "--json-legacy",
             dest="json_legacy",
             action="store_true",
@@ -204,9 +215,12 @@ class Sitadel(object):
             def reporter(fmt: str):
                 """Write the collected findings in ``fmt``; return (path, n)."""
                 findings = Services.get("findings").all()
+                if getattr(args, "aggregate", "site") == "site":
+                    findings = aggregate_site(findings)
+                scoring = score_findings(findings)
                 path = args.output or f"sitadel-report.{fmt}"
                 try:
-                    meta = self._report_meta(Services.get("metrics"))
+                    meta = self._report_meta(Services.get("metrics"), scoring)
                 except NameError:
                     meta = None
                 write_report(findings, fmt, path, meta=meta)
@@ -374,26 +388,43 @@ class Sitadel(object):
         except KeyboardInterrupt:
             raise
         finally:
-            # Write the findings report (console findings are printed live by
-            # Output.finding regardless of the chosen format).
+            # Build the reported view once: aggregate across URLs if requested,
+            # then score it. Console findings were already printed live by
+            # Output.finding; this affects the file report and the summary lines.
+            findings = Services.get("findings").all()
+            view = findings
+            if getattr(args, "aggregate", "site") == "site":
+                view = aggregate_site(findings)
+                stats = summarize(view)
+                Services.get("output").info(
+                    "Aggregated %d finding(s) into %d site-level entries "
+                    "across %d page(s)"
+                    % (len(findings), stats["entries"], stats["affected_urls"])
+                )
+            scoring = score_findings(view)
+            Services.get("output").info(
+                "Risk score: %.1f/100 (%s)"
+                % (scoring["score"], scoring["band"])
+            )
             self._print_metrics(metrics)
+
             if args.report_format != "stdout":
-                findings = Services.get("findings").all()
                 path = args.output or f"sitadel-report.{args.report_format}"
                 legacy = getattr(args, "json_legacy", False)
-                meta = None if legacy else self._report_meta(metrics)
-                write_report(findings, args.report_format, path, meta=meta)
+                meta = None if legacy else self._report_meta(metrics, scoring)
+                write_report(view, args.report_format, path, meta=meta)
                 Services.get("output").info(
-                    f"Wrote {len(findings)} finding(s) to {path}"
+                    f"Wrote {len(view)} finding(s) to {path}"
                 )
             if not quiet:
                 self.bn.postscript()
 
-    def _report_meta(self, metrics) -> dict:
+    def _report_meta(self, metrics, scoring=None) -> dict:
         """Scan identity block for the versioned JSON report envelope.
 
         Everything here is measured, not assumed: a reader can reconcile the
-        request count against the target's own access log.
+        request count against the target's own access log, and recompute the
+        risk score from the per-finding breakdown.
         """
         scan = {
             "target": str(self.url),
@@ -401,6 +432,9 @@ class Sitadel(object):
             "finished_at": datetime.now().astimezone().isoformat(timespec="seconds"),
         }
         scan.update(metrics.snapshot())
+        if scoring is not None:
+            scan["risk_score"] = scoring["score"]
+            scan["scoring"] = scoring
         return {
             "tool": {"name": "Sitadel", "version": __version__},
             "scan": scan,

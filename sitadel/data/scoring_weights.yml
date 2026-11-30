@@ -1,0 +1,40 @@
+# Risk-scoring weights (Sitadel).
+#
+# Every number here changes the reported 0-100 risk score. They live in a data
+# file rather than in code so a user can re-tune them for their environment
+# without patching the scanner, and so the report can cite the exact values that
+# produced its score.
+#
+# per-finding points = severity x confidence x exposure
+# total              = 100 * (1 - exp(-sum(points) / k))
+
+severity:
+  info: 1.0        # hygiene, no direct exploit path
+  low: 3.0         # missing defence-in-depth header
+  medium: 6.0      # weakens a control that matters
+  high: 9.0        # exploitable with modest effort
+  critical: 12.0   # directly leads to compromise
+
+confidence:
+  firm: 1.0        # confirmed from the response itself
+  tentative: 0.6   # heuristic / pattern match
+  unverified: 0.4  # inferred, needs manual confirmation
+  unknown: 0.6
+
+# Exposure grows with the number of endpoints sharing the issue: one page
+# missing a header is a mistake, forty pages is a policy.
+exposure_base: 1.0
+exposure_per_extra_endpoint: 0.1
+exposure_cap: 1.5
+
+# Saturation constant. sum(points)=k maps to ~63/100; the score approaches 100
+# but never reaches it, so a huge finding count cannot produce an absurd number.
+k: 60.0
+
+# Lower bound -> label, evaluated top-down.
+bands:
+  - [0, none]
+  - [20, low]
+  - [40, medium]
+  - [65, high]
+  - [85, critical]

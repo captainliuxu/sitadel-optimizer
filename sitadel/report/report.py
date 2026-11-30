@@ -42,6 +42,9 @@ class Finding:
     occurrences: int = 1
     # Extra URLs (beyond ``url``) where the same de-duplicated issue was seen.
     other_urls: list[str] = field(default_factory=list)
+    # Weighted contribution to the overall risk score (see report/scoring.py).
+    # Defaults to 0 so findings built outside a scored run still serialise.
+    score: float = 0.0
 
 
 def _normalize_url(url: str | None) -> str:
